@@ -14,27 +14,26 @@
         @constraint(m, 10*x-y >= -20)
         @constraint(m, -x+2*y <= 8)
 
-        setsolver(m, ipopt)
-        status = solve(m)
-        @test status == :Optimal
+        set_optimizer(m, ipopt)
+        optimize!(m)
+        status = termination_status(m)
+        @test status == MOI.LOCALLY_SOLVED
 
-        ipopt_val = getobjectivevalue(m)
-        ipopt_x = getvalue(x)
-        ipopt_y = getvalue(y)
+        ipopt_val = objective_value(m)
+        ipopt_x = value(x)
+        ipopt_y = value(y)
 
         #println("Ipopt Solve: $ipopt_val, $ipopt_x, $ipopt_y")
         #println("")
 
-        setsolver(m, katana)
-        status = solve(m)
-        @test status == :Optimal
+        set_optimizer(m, katana)
+        optimize!(m)
+        status = termination_status(m)
+        @test status == MOI.OPTIMAL
 
-        katana_val = getobjectivevalue(m)
-        katana_x = getvalue(x)
-        katana_y = getvalue(y)
-
-        #println("Katana+GLPK Solve: $katana_val, $katana_x, $katana_y")
-        #println("")
+        katana_val = objective_value(m)
+        katana_x = value(x)
+        katana_y = value(y)
 
         @test isapprox(katana_val, ipopt_val, atol=opt_atol, rtol=opt_rtol)
         @test isapprox(katana_x, ipopt_x, atol=sol_atol, rtol=sol_rtol)
@@ -50,27 +49,26 @@
         @objective(m, Min, -x-y)
         @constraint(m, x^2 + y^2 <= 1.0)
 
-        setsolver(m, ipopt)
-        status = solve(m)
-        @test status == :Optimal
+        set_optimizer(m, ipopt)
+        optimize!(m)
+        status = termination_status(m)
+        @test status == MOI.LOCALLY_SOLVED
 
-        ipopt_val = getobjectivevalue(m)
-        ipopt_x = getvalue(x)
-        ipopt_y = getvalue(y)
+        ipopt_val = objective_value(m)
+        ipopt_x = value(x)
+        ipopt_y = value(y)
 
         #println("Ipopt Solve: $ipopt_val, $ipopt_x, $ipopt_y")
         #println("")
 
-        setsolver(m, katana)
-        status = solve(m)
-        @test status == :Optimal
+        set_optimizer(m, katana)
+        optimize!(m)
+        status = termination_status(m)
+        @test status == MOI.OPTIMAL
 
-        katana_val = getobjectivevalue(m)
-        katana_x = getvalue(x)
-        katana_y = getvalue(y)
-
-        #println("Katana+GLPK Solve: $katana_val, $katana_x, $katana_y")
-        #println("")
+        katana_val = objective_value(m)
+        katana_x = value(x)
+        katana_y = value(y)
 
         @test isapprox(katana_val, ipopt_val, atol=opt_atol, rtol=opt_rtol)
         @test isapprox(katana_x, ipopt_x, atol=sol_atol, rtol=sol_rtol)
@@ -78,7 +76,7 @@
     end
 
     @testset "lifting of nonlinear objective function" begin
-        m = Model(solver=katana)
+        m = Model(katana)
 
         @variable(m, x)
         @variable(m, y)
@@ -90,14 +88,12 @@
         @constraint(m, 10*x-y >= -20)
         @constraint(m, -x+2*y <= 8)
 
-        status = solve(m)
-        @test status == :Optimal
+        optimize!(m)
+        status = termination_status(m)
+        @test status == MOI.OPTIMAL
 
-        #println("Katana+GLPK Solve: $(getobjectivevalue(m)), $(getvalue(x)), $(getvalue(y))")
-        #println("")
-
-        @test isapprox(getobjectivevalue(m), 0.0, atol=opt_atol, rtol=opt_rtol)
-        @test isapprox(getvalue(x), 1.0, atol=sol_atol, rtol=sol_rtol)
-        @test isapprox(getvalue(y), 2.0, atol=sol_atol, rtol=sol_rtol)
+        @test isapprox(objective_value(m), 0.0, atol=opt_atol, rtol=opt_rtol)
+        @test isapprox(value(x), 1.0, atol=sol_atol, rtol=sol_rtol)
+        @test isapprox(value(y), 2.0, atol=sol_atol, rtol=sol_rtol)
     end
 end

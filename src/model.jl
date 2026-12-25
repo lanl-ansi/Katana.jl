@@ -1,343 +1,378 @@
-type KatanaFeatures
-    VisData :: Bool
-end
-KatanaFeatures() = KatanaFeatures(false)
+_bounds(s::MOI.LessThan) = (-Inf, s.upper)
+_bounds(s::MOI.GreaterThan) = (s.lower, Inf)
+_bounds(s::MOI.EqualTo) = (s.value, s.value)
+_bounds(s::MOI.Interval) = (s.lower, s.upper)
 
-"""
-The MathProgBase non-linear model for Katana.
-"""
-type KatanaNonlinearModel <: MathProgBase.AbstractNonlinearModel
-    lp_solver    :: MathProgBase.AbstractMathProgSolver
-    linear_model :: Union{Void,JuMP.Model}
-    oracle       :: MathProgBase.AbstractNLPEvaluator
-
-    status       :: Symbol
-    objval       :: Float64
-
-    params       :: KatanaModelParams
-    features     :: KatanaFeatures
-
-    num_constr   :: Int64
-    num_var      :: Int64
-    l_constr     :: Vector{Float64}
-    u_constr     :: Vector{Float64}
-    objislinear  :: Bool
-
-    nlconstr_ixs :: Vector{Int64} # indices of the NL constraints
-    num_nlconstr :: Int
-
-    # visualisation logging
-    linear_cuts  :: Vector{ConstraintRef{Model,LinearConstraint}}
-    lp_sols      :: Vector{Vector{Float64}}
-
-    # stats
-    iter   :: Int
-    numcuts :: Int
-    soltime :: Float64
-
-    KatanaNonlinearModel() = new()
-end
-
-function KatanaNonlinearModel(lps::MathProgBase.AbstractMathProgSolver, feats::Vector{Symbol}, model_params::KatanaModelParams)
-    katana = KatanaNonlinearModel() # don't initialise everything yet
-    katana.lp_solver = lps
-    katana.status = :None
-    katana.objval = NaN
-
-    katana.params = model_params
-
-    katana.features = KatanaFeatures()
-    for f in feats
-        setfield!(katana.features, f, true)
+_affine(f::MOI.VariableIndex, vars) = 1.0 * vars[f.value]
+function _affine(f::MOI.ScalarAffineFunction, vars)
+    expr = JuMP.AffExpr(f.constant)
+    for term in f.terms
+        JuMP.add_to_expression!(expr, term.coefficient, vars[term.variable.value])
     end
-
-    katana.nlconstr_ixs = Vector{Int}()
-    katana.linear_cuts = Vector{ConstraintRef{Model,LinearConstraint}}()
-    katana.lp_sols = Vector{Vector{Float64}}()
-
-    katana.iter = 0
-    katana.numcuts = 0
-    return katana
+    return expr
 end
 
-function MathProgBase.NonlinearModel(s::KatanaSolver)
-    return KatanaNonlinearModel(s.lp_solver, s.features, s.model_params)
-end
-
-# add a cut to the internal LP
-function _addcut(m::KatanaNonlinearModel, cut::AffExpr, lb::Float64, ub::Float64)
-    if !isempty(filter(x -> !isfinite(x), cut.coeffs))
-        Base.warn("Nonlinear constraint or objective likely undefined within domain")
-        m.status = :Error
+function _addcut!(opt, lp, cut, lb, ub; pool=nothing)
+    isfinite(cut.constant) && all(isfinite, values(cut.terms)) ||
+        throw(DomainError(cut, "Non-finite cutting plane"))
+    if all(iszero, values(cut.terms)) && lb <= cut.constant <= ub
         return
     end
-    c = cut.constant
-    newconstr = LinearConstraint(cut, lb-c, ub-c)
-    cref = JuMP.addconstraint(m.linear_model, newconstr) # add this cut to the LP
-    m.numcuts += 1
-    m.features.VisData && push!(m.linear_cuts, cref)
-end
-
-function MathProgBase.loadproblem!(
-    m::KatanaNonlinearModel,
-    num_var::Int, num_constr::Int,
-    l_var::Vector{Float64}, u_var::Vector{Float64},
-    l_constr::Vector{Float64}, u_constr::Vector{Float64},
-    sense::Symbol, d::MathProgBase.AbstractNLPEvaluator)
-
-    # setup the internal LP model
-    m.linear_model = Model(solver=m.lp_solver)
-
-    # set up LP variables
-    @variable(m.linear_model, l_var[i] <= x[i=1:num_var] <= u_var[i])
-    vertex = fill(NaN, num_var) # may need a vertex of the variables' bounds polytope
-    status = solve(m.linear_model, suppress_warnings=true)
-    if status == :Optimal
-        vertex = MathProgBase.getsolution(internalmodel(m.linear_model))
-    end
-
-    # initialise other fields of the KatanaNonlinearModel
-    m.num_var = num_var
-    m.num_constr = num_constr
-    m.l_constr = l_constr
-    m.u_constr = u_constr
-
-    # copy linear constraints to linear model by constructing Newton cuts
-    #  these Newton cuts recreate the original linear constraint
-    # act as if there is an auxiliary variable so that we can generate a 'cut'
-    #  on the objective as well, if the objective is linear, in order to recreate
-    #  the original linear objective as a constraint
-    fsep = KatanaFirstOrderSeparator() # with default algo
-    epi_d = EpigraphNLPEvaluator(d, num_var+1, num_constr+1) # wrap d
-    initialize!(fsep, m.linear_model, num_var+1, num_constr+1, epi_d)
-    pt = zeros(num_var+1)
-    precompute!(fsep, pt)
-    for i=1:num_constr
-        if MathProgBase.isconstrlinear(d, i)
-            cut = gencut(fsep, pt, (l_constr[i], u_constr[i]), i)
-            _addcut(m, cut, l_constr[i], u_constr[i])
-        else
-            push!(m.nlconstr_ixs, i) # keep track of these NL constraints for later
-        end
-    end
-
-    # if nonlinear objective, create new variable and bound it by the objective
-    m.objislinear = MathProgBase.isobjlinear(d)
-    if m.objislinear
-        m.params.log_level > 0 && println("objective is linear")
-        # this 'cut' approximates the original linear objective exactly
-        cut = gencut(fsep, pt, (0,0), num_constr+1) # get AffExpr for linear objective
-        @assert cut.vars[end].col == num_var+1
-        pop!(cut.vars) # pop non-existant 'variable'
-        pop!(cut.coeffs) # and its coefficient
-        JuMP.setobjective(m.linear_model, sense, cut)
+    ref = if lb == ub
+        JuMP.@constraint(lp, cut == lb)
+    elseif isfinite(lb) && isfinite(ub)
+        # Two inequalities also work with LP solvers without interval support.
+        JuMP.@constraint(lp, cut >= lb)
+        JuMP.@constraint(lp, cut <= ub)
+    elseif isfinite(lb)
+        JuMP.@constraint(lp, cut >= lb)
+    elseif isfinite(ub)
+        JuMP.@constraint(lp, cut <= ub)
     else
-        m.params.log_level > 0 && println("objective is nonlinear")
+        return
+    end
+    opt.result.numcuts += 1
+    opt.vis_data && push!(opt.result.linear_cuts, (copy(cut), lb, ub))
+    if pool !== nothing && xor(isfinite(lb), isfinite(ub))
+        _track_cut!(pool, ref)
+    end
+    return
+end
 
-        @variable(m.linear_model, y) # add auxiliary variable
-        m.num_var += 1
-        @objective(m.linear_model, sense, y)
+function _setup!(opt, lp)
+    data = opt.data
+    indices = MOI.get(data, MOI.ListOfVariableIndices())
+    sense = MOI.get(data, MOI.ObjectiveSense())
+    n = length(indices)
+    vars = JuMP.@variable(lp, x[1:n])
+    lower, upper = fill(-Inf, n), fill(Inf, n)
+    modern = MOI.Nonlinear.Model()
+    modern_bounds = MOI.NLPBoundsPair[]
+    for (F, S) in MOI.get(data, MOI.ListOfConstraintTypesPresent())
+        for ci in MOI.get(data, MOI.ListOfConstraintIndices{F,S}())
+            f = MOI.get(data, MOI.ConstraintFunction(), ci)
+            s = MOI.get(data, MOI.ConstraintSet(), ci)
+            lb, ub = _bounds(s)
+            if f isa MOI.VariableIndex
+                lower[f.value] = max(lower[f.value], lb)
+                upper[f.value] = min(upper[f.value], ub)
+            elseif f isa MOI.ScalarAffineFunction
+                _addcut!(opt, lp, _affine(f, vars), lb, ub)
+            else
+                MOI.Nonlinear.add_constraint(modern, f, s)
+                push!(modern_bounds, MOI.NLPBoundsPair(lb, ub))
+            end
+        end
+    end
+    for i in 1:n
+        isfinite(lower[i]) && JuMP.set_lower_bound(vars[i], lower[i])
+        isfinite(upper[i]) && JuMP.set_upper_bound(vars[i], upper[i])
+    end
 
-        # determine bounds on epigraph constraint and add to constraints
-        #   for Max, we have y <= f(x) aka f(x) - y >= 0
-        #   for Min, we have y >= f(x) aka f(x) - y <= 0
-        l_obj, u_obj = sense == :Max ? (0.0, Inf) : (-Inf, 0.0)
-        push!(m.l_constr, l_obj)
-        push!(m.u_constr, u_obj)
-        m.num_constr += 1
-        push!(m.nlconstr_ixs, m.num_constr) # add new constraint to list of NL indices
+    legacy = MOI.get(data, MOI.NLPBlock())
+    legacy_obj = sense != MOI.FEASIBILITY_SENSE && legacy !== nothing && legacy.has_objective
+    ftype = MOI.get(data, MOI.ObjectiveFunctionType())
+    f = sense == MOI.FEASIBILITY_SENSE || legacy_obj ? nothing :
+        MOI.get(data, MOI.ObjectiveFunction{ftype}())
+    modern_obj = f isa Nonlinear
+    modern_obj && MOI.Nonlinear.set_objective(modern, f)
+    blocks = NLPBlock[]
+    if !isempty(modern_bounds) || modern_obj
+        evaluator = MOI.Nonlinear.Evaluator(modern, MOI.Nonlinear.SparseReverseMode(), indices)
+        push!(blocks, NLPBlock(evaluator, modern_bounds, modern_obj))
+    end
+    if legacy !== nothing && (!isempty(legacy.constraint_bounds) || legacy_obj)
+        push!(blocks, NLPBlock(legacy.evaluator, legacy.constraint_bounds, legacy_obj))
+    end
 
-        # we can actually introduce a "decent" bound on t by exploiting the
-        # convexity of f, assuming all other problem variables x are upper- and lower-bounded
-        # 1. solve LP consisting of variable bounds on x, no objective, to compute vertex x*
-        #       - this was done earlier, before adding linear constraints
-        # 2. at x*, compute f(x*) and a hyperplane tangent to that point
-        #       - this is of course done by our cutting-plane algorithm!
-        if any(isnan, vertex)
-            Base.warn("Problem variables insufficiently bounded!")
+    lifted = legacy_obj || modern_obj
+    if lifted
+        # The separator indexes columns through lp[:x].
+        push!(vars, JuMP.@variable(lp, epigraph))
+        JuMP.set_objective(lp, sense, vars[end])
+    elseif f !== nothing
+        JuMP.set_objective(lp, sense, _affine(f, vars))
+    end
+    bounds = MOI.NLPBoundsPair[]
+    for block in blocks
+        for b in block.bounds
+            if isfinite(b.lower) == isfinite(b.upper)
+                throw(ArgumentError("Katana requires one-sided nonlinear constraints"))
+            end
+            push!(bounds, b)
+        end
+        if block.objective
+            push!(bounds, sense == MOI.MIN_SENSE ? MOI.NLPBoundsPair(-Inf, 0.0) :
+                MOI.NLPBoundsPair(0.0, Inf))
+        end
+    end
+
+    # Honor primal starts, particularly for log, square root and perspective
+    # functions where the default LP point may be outside the domain.
+    seed = zeros(length(vars))
+    default = copy(seed)
+    for i in 1:n
+        lower[i] <= upper[i] || continue
+        default[i] = isfinite(lower[i]) && isfinite(upper[i]) ?
+            lower[i] / 2 + upper[i] / 2 : clamp(0.0, lower[i], upper[i])
+        start = MOI.get(data, MOI.VariablePrimalStart(), indices[i])
+        seed[i] = start === nothing ? default[i] : clamp(start, lower[i], upper[i])
+    end
+    opt.result.num_var = length(vars)
+    return vars, bounds, CuttingPlaneEvaluator(blocks, n, Tuple{Int,Int}[]),
+        seed, default, lower, upper, lifted
+end
+
+function _evaluate!(sep, oracle, values, x)
+    try
+        precompute!(sep, x)
+        if sep isa KatanaFirstOrderSeparator
+            copyto!(values, sep.g)
+            return all(isfinite, values) && all(isfinite, sep.jac)
+        end
+        MOI.eval_constraint(oracle, values, x)
+        return all(isfinite, values)
+    catch err
+        err isa DomainError || rethrow()
+        return false
+    end
+end
+
+function _cuts!(opt, lp, bounds, x, values; target=x, all_rows=false, pool=nothing)
+    sep = opt.separator
+    added = 0
+    violations = Float64[]
+    for (i, b) in enumerate(bounds)
+        if all_rows || target !== x || !isconstrsat(sep, i, b.lower, b.upper, opt.f_tol)
+            cut = gencut(sep, x, (b.lower, b.upper), i)
+            if target !== x
+                v = JuMP.value(v -> target[JuMP.index(v).value], cut)
+                b.lower - opt.f_tol <= v <= b.upper + opt.f_tol && continue
+            end
+            _addcut!(opt, lp, cut, b.lower, b.upper; pool)
+            added += 1
+            push!(violations, max(0.0, b.lower - values[i], values[i] - b.upper))
+        end
+    end
+    return added, violations
+end
+
+# If an LP point is outside the evaluator domain, look for a finite
+# linearization on the segment from the last valid point. Only add cuts that
+# actually separate the LP point; do not claim convergence on an invalid point.
+function _separate_invalid!(opt, lp, oracle, bounds, values, anchor, target)
+    lo, hi = 0.0, 1.0
+    for _ in 1:48
+        a = (lo + hi) / 2
+        x = anchor .+ a .* (target .- anchor)
+        if _evaluate!(opt.separator, oracle, values, x)
+            added, _ = _cuts!(opt, lp, bounds, x, values; target)
+            added > 0 && return added
+            lo = a
         else
-            push!(vertex, MathProgBase.eval_f(d, vertex))
-            precompute!(fsep, vertex)
-            cut = gencut(fsep, vertex, (l_obj, u_obj), m.num_constr)
-            round_coefs(cut, m.params.cut_coef_rng)
-            _addcut(m, cut, l_obj, u_obj)
+            hi = a
         end
-
-        d = EpigraphNLPEvaluator(d, num_var+1, num_constr+1) # wrap d
     end
-    m.num_nlconstr = length(m.nlconstr_ixs)
-
-    # initialise the AbstractKatanaSeparator passed to the model
-    sep = m.params.separator
-    initialize!(sep, m.linear_model, m.num_var, m.num_constr, d)
+    return 0
 end
 
-function boundroutine(m::KatanaNonlinearModel, ray)
-    # bounding: binary search on unbounded ray until feasibility violated,
-    #           at that point, we are outside the constraint surface - make a cut
-    #           on the violated constraint(s)
-    # NB: this method only works if the feasible region intersects with a sphere of radius 4
-    #     around the origin.
-    for n=2:1023
-        x = (2.0^n)*ray
-        allsat = true
-        precompute!(m.params.separator, x)
-        for i in m.nlconstr_ixs
-            sat = isconstrsat(m.params.separator, i, m.l_constr[i], m.u_constr[i], m.params.f_tol)
-            if !sat
-                cut = gencut(m.params.separator, x, (m.l_constr[i], m.u_constr[i]), i)
-                round_coefs(cut, m.params.cut_coef_rng)
-                _addcut(m, cut, m.l_constr[i], m.u_constr[i])
+function _bound_ray!(opt, lp, ray, oracle, bounds, values, anchor)
+    all(isfinite, ray) || return false
+    scale = maximum(abs, ray; init=0.0)
+    scale > 0 || return false
+    direction = ray ./ scale
+    # Probe geometrically along the LP improving direction from a point where
+    # the evaluator is defined. Failure to cut the ray is not a proof that
+    # the original nonlinear problem is unbounded.
+    last = anchor
+    for k in 0:40
+        x = anchor .+ (2.0^k) .* direction
+        if _evaluate!(opt.separator, oracle, values, x)
+            added, _ = _cuts!(opt, lp, bounds, x, values)
+            added > 0 && return true
+            last = x
+        elseif _separate_invalid!(opt, lp, oracle, bounds, values, last, x) > 0
+            return true
+        else
+            return false
+        end
+    end
+    return false
+end
+
+# Some LP backends do not return a usable ray. Use a temporary box to obtain
+# trial points; only the global supporting planes survive removal of the box.
+function _probe_box!(opt, lp, vars, oracle, bounds, values, anchor, solve_lp!)
+    for k in 2:24
+        radius = 2.0^k
+        box = JuMP.@constraint(lp, [i in eachindex(vars)],
+            anchor[i] - radius <= vars[i] <= anchor[i] + radius)
+        point = try
+            solve_lp!()
+            JuMP.termination_status(lp) == MOI.OPTIMAL ? JuMP.value.(vars) : nothing
+        finally
+            JuMP.delete.(Ref(lp), box)
+        end
+        point === nothing && continue
+        if _evaluate!(opt.separator, oracle, values, point)
+            added, _ = _cuts!(opt, lp, bounds, point, values)
+            added > 0 && return true
+        elseif _separate_invalid!(opt, lp, oracle, bounds, values, anchor, point) > 0
+            return true
+        end
+    end
+    return false
+end
+
+function _stop!(opt, status, reason)
+    opt.result.status = status
+    opt.result.reason = reason
+    return
+end
+
+function _solve!(opt, progress_started)
+    lp = JuMP.Model(opt.lp_solver)
+    opt.lp_silent && JuMP.set_silent(lp)
+    vars, bounds, oracle, seed, default, lower, upper, lifted = _setup!(opt, lp)
+    result = opt.result
+    sep = opt.separator
+    values = zeros(length(bounds))
+    any(lower .> upper) && return _stop!(opt, MOI.INFEASIBLE, "Inconsistent variable bounds")
+    progress = !opt.silent && opt.log_level > 0
+    progress && _log_initial_lp(opt, lp, result.numcuts, lower, upper, bounds, lifted)
+    anchor = seed
+    if !isempty(bounds)
+        initialize!(sep, lp, length(vars), length(bounds), oracle)
+        nearby = copy(default)
+        for i in eachindex(lower)
+            nearby[i] = clamp(default[i] + (default[i] == upper[i] ? -0.1 : 0.1), lower[i], upper[i])
+        end
+        point = findfirst(x -> _evaluate!(sep, oracle, values, x), (seed, default, nearby))
+        point === nothing && return _stop!(opt, MOI.INVALID_MODEL,
+            "Nonlinear evaluation failed at the initial point; provide valid primal starts")
+        anchor = (seed, default, nearby)[point]
+        _cuts!(opt, lp, bounds, anchor, values; all_rows=true)
+    end
+
+    previous = nothing
+    pool = opt.max_cut_age == 0 ? nothing : _CutPool(opt.max_cut_age, opt.f_tol)
+    sense = JuMP.objective_sense(lp)
+    ray_attempts = 0
+    lp_time = 0.0
+    outside_start = time()
+    function solve_lp!()
+        started = time()
+        JuMP.optimize!(lp)
+        lp_time += time() - started
+        return
+    end
+    while result.iter < opt.iter_cap
+        solve_lp!()
+        status = JuMP.termination_status(lp)
+        if status in (MOI.DUAL_INFEASIBLE, MOI.INFEASIBLE_OR_UNBOUNDED) && !isempty(bounds)
+            if _restore_cuts!(pool, lp, result)
+                pool = nothing
+                previous = nothing
+                continue
             end
-            allsat &= sat
+            ray_attempts += 1
+            progress && _log_probe(ray_attempts, status)
+            ray = JuMP.primal_status(lp) == MOI.INFEASIBILITY_CERTIFICATE ? JuMP.value.(vars) : nothing
+            if ray_attempts <= max(16, 2 * length(vars))
+                _probe_box!(opt, lp, vars, oracle, bounds, values, anchor, solve_lp!) && continue
+                ray !== nothing && _bound_ray!(opt, lp, ray, oracle, bounds, values, anchor) && continue
+            end
+            n = oracle.n
+            if _proves_quadratic_unboundedness(opt.data, view(anchor, 1:n),
+                    ray === nothing ? nothing : view(ray, 1:n), sense)
+                result.objective_bound = sense == MOI.MIN_SENSE ? -Inf : Inf
+                return _stop!(opt, MOI.DUAL_INFEASIBLE, "Certified unbounded quadratic model")
+            end
+            !opt.silent && _warn_unbounded_relaxation()
+            return _stop!(opt, MOI.OTHER_LIMIT, "Could not bound the LP relaxation")
+        elseif status != MOI.OPTIMAL
+            return _stop!(opt, status, "LP relaxation: $(JuMP.raw_status(lp))")
         end
-
-        if !allsat break end # stop searching in this direction
-    end
-end
-
-# determine largest coefficient and set all coefs more than cut_coef_rng lower to 0
-function round_coefs( cut::AffExpr, cut_coef_rng::Float64)
-    max_coef = maximum(cut.coeffs)
-    for i=1:length(cut.coeffs)
-        if cut.coeffs[i] + cut_coef_rng < max_coef
-            cut.coeffs[i] = 0.0
+        result.iter += 1
+        point = JuMP.value.(vars)
+        opt.vis_data && push!(result.lp_sols, point)
+        obj = JuMP.objective_value(lp)
+        if opt.max_cut_age == 0 || isnan(result.objective_bound)
+            result.objective_bound = obj
+        elseif sense == MOI.MIN_SENSE
+            result.objective_bound = max(result.objective_bound, obj)
+        elseif sense == MOI.MAX_SENSE
+            result.objective_bound = min(result.objective_bound, obj)
         end
+        pool === nothing || _age_cuts!(pool, point)
+        valid = isempty(bounds) || _evaluate!(sep, oracle, values, point)
+        if valid
+            anchor = point
+            added, violations = _cuts!(opt, lp, bounds, point, values; pool)
+        else
+            added = _separate_invalid!(opt, lp, oracle, bounds, values, anchor, point)
+            violations = Float64[]
+            if added == 0
+                if result.iter < opt.iter_cap && _restore_cuts!(pool, lp, result)
+                    pool = nothing
+                    previous = nothing
+                    continue
+                end
+                return _stop!(opt, MOI.NUMERICAL_ERROR,
+                    "Could not separate an LP point outside the nonlinear domain")
+            end
+        end
+        converged = added == 0
+        stalled = previous !== nothing && opt.obj_eps >= 0 &&
+            abs(obj - previous) <= opt.obj_eps * max(1.0, abs(obj))
+        if progress && (converged || stalled || result.iter == opt.iter_cap ||
+                        result.iter % opt.log_level == 0)
+            elapsed = time() - outside_start
+            _log_progress(result.iter, result.numcuts, added, valid, violations, lp_time,
+                elapsed - lp_time; header=!progress_started[])
+            progress_started[] = true
+            lp_time = 0.0
+            outside_start = time()
+        end
+        if converged
+            result.primal = point[1:oracle.n]
+            # Report the original objective, not the lifted LP bound.
+            result.objective = lifted ? only(
+                MOI.eval_objective(block.evaluator, result.primal)
+                for block in oracle.blocks if block.objective
+            ) : obj
+            return _stop!(opt, MOI.OPTIMAL, "Cutting-plane convergence")
+        elseif stalled
+            if result.iter < opt.iter_cap && _restore_cuts!(pool, lp, result)
+                pool = nothing
+                previous = nothing
+                continue
+            end
+            return _stop!(opt, MOI.OTHER_LIMIT, "LP objective stabilized before nonlinear feasibility")
+        end
+        if pool !== nothing && result.iter % 10 == 0 && result.iter < opt.iter_cap
+            _retire_cuts!(pool, lp, result)
+        end
+        previous = obj
     end
+    return _stop!(opt, MOI.ITERATION_LIMIT, "Cutting-plane iteration limit")
 end
 
-function print_header()
-    @printf("%-10s %-15s %-15s %-20s %-20s %-15s\n", "Iteration", "Total cuts", "Cuts added", "Max constr. viol.", "Avg constr. viol.", "Current cuts")
-end
-
-function print_stats(m::KatanaNonlinearModel, iter_lastprnt, cuts_lastprnt, max_viol)
-    avg = cuts_lastprnt/(iter_lastprnt*m.num_nlconstr)
-    # TODO for now, number of active cuts is same as number of cuts since we don't dynamically remove cuts yet
-    @printf("%-10d %-15d %-15d %-20d %-20.2f %-15d\n", m.iter, m.numcuts, cuts_lastprnt, max_viol, avg, m.numcuts)
-end
-
-function MathProgBase.optimize!(m::KatanaNonlinearModel)
-    # fixpoint algorithm:
-    # 1. run LP solver to compute x*
-    # 2. for every unsatisfied non-linear constraint (±f_tol):
-    #   3. add cut with specified cutting method
-    # 4. check convergence (|g(x) - c| <= f_tol for all g) 
-
-    # presolve: resolve initially-unbounded LP
+function MOI.optimize!(opt::Optimizer)
+    opt.result = KatanaNonlinearModel()
     start = time()
-    status = solve(m.linear_model,suppress_warnings=true)
-    if status == :Unbounded
-        Base.warn("Automatically bounding unbounded LP")
-    end
-
-    mpb_lp = internalmodel(m.linear_model)
-    i = 0
-    while status == :Unbounded && i < m.num_var
-        ray = MathProgBase.getunboundedray(mpb_lp)
-        m.params.log_level > 0 && println("Unbounded ray along: $ray")
-        boundroutine(m, ray) # bound along unbounded ray of LP
-        m.status == :Error && return m.status
-        status = solve(m.linear_model,suppress_warnings=true)
-        i += 1
-    end
-
-    if status == :Unbounded # if it's still unbounded
-        Base.warn("Katana could not resolve unbounded LP")
-        return m.status = status
-    end
-
-    if m.params.log_level > 0
-        print_header()
-    end
-
-    allsat = false
-    cuts_lastprnt = 0 # number of cuts since last printout
-    max_viol = 0
-    obj_prev = Inf
-    while !allsat && m.iter < m.params.iter_cap
-        m.iter += 1
-        status = solve(m.linear_model, suppress_warnings=true)
-
-        if status != :Optimal # give up
-            return m.status = status
+    progress_started = Ref(false)
+    try
+        _solve!(opt, progress_started)
+    catch err
+        if err isa DomainError
+            _stop!(opt, MOI.NUMERICAL_ERROR, err.msg)
+        else
+            rethrow()
         end
-
-        xstar = MathProgBase.getsolution(mpb_lp)
-
-        m.features.VisData && push!(m.lp_sols, xstar)
-        precompute!(m.params.separator, xstar)
-        allsat = true # base case
-
-        cuts_viol = 0
-        for i in m.nlconstr_ixs # iterate only over NL constraints, possibly including epigraph constraint
-            sat = isconstrsat(m.params.separator, i, m.l_constr[i], m.u_constr[i], m.params.f_tol)
-            if !sat # if constraint not satisfied, call separator API to generate the cut
-                cut = gencut(m.params.separator, xstar, (m.l_constr[i], m.u_constr[i]), i)
-                round_coefs(cut, m.params.cut_coef_rng)
-                _addcut(m, cut, m.l_constr[i], m.u_constr[i])
-                m.status == :Error && return m.status
-                cuts_viol += 1
-            end
-
-            allsat &= sat # loop condition: each constraint must be satisfied
-        end
-        max_viol = max(max_viol, cuts_viol)
-        cuts_lastprnt += cuts_viol
-
-        obj = MathProgBase.getobjval(mpb_lp)
-        obj_delta = abs((obj_prev - obj)/obj)
-        obj_prev = obj
-
-        if m.params.log_level > 0
-            r = m.iter % m.params.log_level
-            if r == 0
-                (m.iter % (m.params.log_level*50) == 0) && print_header()
-                print_stats(m, m.params.log_level, cuts_lastprnt, max_viol)
-                cuts_lastprnt = 0
-                max_viol = 0
-            elseif allsat # print on last iteration also
-                print_stats(m, r, cuts_lastprnt, max_viol)
-            elseif obj_delta <= m.params.obj_eps
-                print_stats(m, m.iter, cuts_lastprnt, max_viol)
-            end
-        end
-
-        # check convergence of objective value (if obj_eps is <0 ignore this feature)
-        if obj_delta <= m.params.obj_eps
-            break
-        end
+    finally
+        opt.result.soltime = time() - start
+        progress_started[] && _log_progress_end()
     end
-
-    m.soltime = time() - start
-
-    if m.iter >= m.params.iter_cap
-        status = :UserLimit
-    end
-
-    m.status = status
-    return m.status
+    return
 end
-
-"""
-    numiters(m::KatanaNonlinearModel)
-
-Returns the number of iterations taken by the model.
-"""
-numiters(m::KatanaNonlinearModel) = m.iter
-
-"""
-    numcuts(m::KatanaNonlinearModel)
-
-Returns the number of linear cuts added to the model. Includes linear constraints initially present.
-"""
-numcuts(m::KatanaNonlinearModel) = m.numcuts
-
-MathProgBase.setwarmstart!(m::KatanaNonlinearModel, x) = fill(0.0, length(x))
-
-MathProgBase.status(m::KatanaNonlinearModel) = m.status
-MathProgBase.getobjval(m::KatanaNonlinearModel) = getobjectivevalue(m.linear_model)
-
-# any auxiliary variables will need to be filtered from this at some point
-MathProgBase.getsolution(m::KatanaNonlinearModel) = MathProgBase.getsolution(internalmodel(m.linear_model))
-
-MathProgBase.getsolvetime(m::KatanaNonlinearModel) = m.soltime

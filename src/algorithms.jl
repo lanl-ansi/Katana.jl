@@ -1,19 +1,14 @@
 # this requires a first order separator for which first-order information near a point has been precomputed
 #  that means, `a` is not used, but exists for API compatibility
-function linear_oa_cut(sep::KatanaFirstOrderSeparator, a, b, i::Int)
+function linear_oa_cut(sep::KatanaFirstOrderSeparator, point, bounds, i::Int)
     # construct the affine expression from sparse gradient:
     #  g_i(a) + (x-a) ⋅ ∇g_i(a)
-    v = Vector{JuMP.Variable}()
-    coefs = Vector{Float64}()
-    b = sep.g[i] # evaluated constraint
-    for (col,colix) in zip(sep.sp_cols[i], sep.sp_col_inds[i]) # sparse row
-        # lookup JuMP variable from column index:
-        var = JuMP.Variable(sep.linear_model, col)
-        push!(v,var)
+    cut = JuMP.AffExpr(sep.g[i])
+    for (col, colix) in zip(sep.sp_cols[i], sep.sp_col_inds[i])
         partial = sep.jac[colix]
-        push!(coefs, partial)
-        b += -sep.xstar[col]*partial
+        cut.constant -= sep.xstar[col] * partial
+        JuMP.add_to_expression!(cut, partial, sep.linear_model[:x][col])
     end
-    AffExpr(v, coefs, b) # return an affine expression
+    return cut
 end
 

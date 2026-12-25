@@ -1,29 +1,28 @@
-export AbstractKatanaSeparator, KatanaFirstOrderSeparator, initialize!, precompute!, gencut!
-
-using Compat
-
-"""
-See the [User Manual](manual.html#Implementing-Custom-Separators-1) for an explanation of the motivation behind this class.
-"""
-@compat abstract type AbstractKatanaSeparator end
+export AbstractKatanaSeparator, KatanaFirstOrderSeparator
+export initialize!, precompute!, gencut, isconstrsat
 
 """
-    initialize!(sep::AbstractKatanaSeparator, linear_model, num_var, num_constr, oracle::MathProgBase.AbstractNLPEvaluator)
+Interface for nonlinear separation oracles used by Katana.
+"""
+abstract type AbstractKatanaSeparator end
 
-Initialise an instance of a subtype of `AbstractKatanaSeparator` with information about the KatanaNonlinearModel. This method is called by `loadproblem!` and MUST be overridden.
+"""
+    initialize!(sep::AbstractKatanaSeparator, linear_model, num_var, num_constr, oracle)
+
+Initialize a separator before generating cuts.
 
 `linear_model` is the internal linear model of the `KatanaNonlinearModel`.
 
 `num_var` is the number of solution variables, as passed by Katana. `num_constr` is the number of
 constraints in the problem, as passed by Katana. See solver implementation for details.
 
-`oracle` can be queried for first- and second- derivative information and must be initialised in this method (see MathProgBase
-documentation on nonlinear models).
+`oracle` is an `MOI.AbstractNLPEvaluator` exposing nonlinear rows and their
+first derivatives. Initialize its desired features in this method.
 """
-initialize!(sep::AbstractKatanaSeparator, linear_model, num_var, num_constr, oracle::MathProgBase.AbstractNLPEvaluator) = error("Not implemented: Katana.initialize!")
+function initialize! end
 
 """
-    gencut!(sep::AbstractKatanaSeparator, xstar, i)
+    gencut(sep::AbstractKatanaSeparator, xstar, bounds, i)
 
 Generate a cut given an LP solution `xstar` for constraint `i`. `bounds` is a 2-tuple of `(lb,ub)`. Since constraints are convex,
 one of the tuple bounds will be finite, and defines the level set of the constraint function.
@@ -31,7 +30,7 @@ This method MUST be overridden for a subtype of `AbstractKatanaSeparator`. It is
 
 Return a JuMP.AffExpr object.
 """
-gencut(sep::AbstractKatanaSeparator, xstar, bounds, i) = error("Not implemented: Katana.gencut!")
+function gencut end
 
 """
     isconstrsat(sep::AbstractKatanaSeparator, i, lb, ub, f_tol)
@@ -40,7 +39,7 @@ Returns true if the ``i``th constraint is satisfied for the given bounds and tol
 This method MUST be overriden for a subtype of `AbstractKatanaSeparator` as querying evaluated constraints is
 implementation-dependent.
 """
-isconstrsat(sep::AbstractKatanaSeparator, i, lb, ub, f_tol) = error("Not implemented: Katana.isconstrsat")
+function isconstrsat end
 
 """
     precompute!(sep::AbstractKatanaSeparator, xstar)
@@ -55,19 +54,19 @@ precompute!(sep::AbstractKatanaSeparator, xstar) = nothing
 """
 An implementation of `AbstractKatanaSeparator` for any first-order cutting algorithm.
 """
-type KatanaFirstOrderSeparator <: AbstractKatanaSeparator
+mutable struct KatanaFirstOrderSeparator <: AbstractKatanaSeparator
     sp_cols :: Vector{Vector{Int}} # column indices in Jacobian by row
     sp_col_inds :: Vector{Vector{Int}} # original indices in sparse Jacobian vector
 
     linear_model :: JuMP.Model # JuMP LP model used by KatanaNonlinearModel
-    oracle :: MathProgBase.AbstractNLPEvaluator # evaluator queried as oracle
+    oracle :: MOI.AbstractNLPEvaluator
 
     num_var :: Int
     num_constr :: Int
 
     # first-order derivative information:
     xstar :: Vector{Float64}
-    g     :: Vector{Float64} # vector of constraint values returned by MathProgBase.eval_g()
+    g     :: Vector{Float64}
     jac   :: Vector{Float64} # jacobian sparse matrix
 
     algo # cutting-plane generator that takes: separator, point and constraint index and returns an AffExpr
@@ -82,25 +81,23 @@ function initialize!(sep          :: KatanaFirstOrderSeparator,
                      linear_model :: JuMP.Model,
                      num_var      :: Int,
                      num_constr   :: Int,
-                     oracle       :: MathProgBase.AbstractNLPEvaluator)
+                     oracle       :: MOI.AbstractNLPEvaluator)
     sep.linear_model = linear_model
 
-    MathProgBase.initialize(oracle, [:Grad, :Jac])
+    MOI.initialize(oracle, [:Jac])
     sep.oracle = oracle
 
     # map info of Jacobian J_g to allow faster lookups of nonzero entries by row:
-    sp_rows, sp_cols = MathProgBase.jac_structure(oracle)
-    sep.sp_cols = Vector{Int}[ [] for i=1:num_constr] # map a row to vector of nonzero columns' indices
-    sep.sp_col_inds = Vector{Int}[ [] for i=1:num_constr] # map row to vector of indices in sparse matrix
-    N = length(sp_rows) # number of sparse entries
-    for ind in 1:N
-        i,j = sp_rows[ind],sp_cols[ind]
+    sparsity = MOI.jacobian_structure(oracle)
+    sep.sp_cols = [Int[] for _ in 1:num_constr]
+    sep.sp_col_inds = [Int[] for _ in 1:num_constr]
+    for (ind, (i, j)) in enumerate(sparsity)
         push!(sep.sp_cols[i], j) # column j is nonzero in row i
         push!(sep.sp_col_inds[i], ind)
     end
 
     sep.g = zeros(num_constr)
-    sep.jac = zeros(N)
+    sep.jac = zeros(length(sparsity))
 
     sep.num_var = num_var
     sep.num_constr = num_constr
@@ -109,8 +106,8 @@ end
 # Implements precompute! for KatanaFirstOrderSeparators. This evaluates every constraint at the point xstar and computes
 #  and stores the sparse Jacobian at xstar
 function precompute!(sep::KatanaFirstOrderSeparator, xstar)
-    MathProgBase.eval_jac_g(sep.oracle, sep.jac, xstar) # hopefully variable ordering is consistent with MPB
-    MathProgBase.eval_g(sep.oracle, sep.g, xstar) # evaluate constraints
+    MOI.eval_constraint(sep.oracle, sep.g, xstar)
+    MOI.eval_constraint_jacobian(sep.oracle, sep.jac, xstar)
 
     sep.xstar = xstar # ensure that the x* point matches the gradient information that is precomputed
 end
