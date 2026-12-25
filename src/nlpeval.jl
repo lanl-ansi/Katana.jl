@@ -1,64 +1,73 @@
-
-"""
-Wrapper for any `MathProgBase.AbstractNLPEvaluator` instance. Acts as an NLP evaluator for an NLP that has been transformed
-into epigraph form by treating the NL objective as if it were a constraint.
-"""
-type EpigraphNLPEvaluator <: MathProgBase.AbstractNLPEvaluator
-    nlpeval :: MathProgBase.AbstractNLPEvaluator # wrapped evaluator
-    num_var :: Int # number of variables including any auxiliary variable
-    num_constr :: Int # number of constraints including any constraint on objective
-
-    ∇f :: Vector{Float64} # don't bother reallocating space for this on each call to eval_jac_g
+# Present native MOI nonlinear functions and the legacy JuMP NLP block to the
+# separator as one first-order evaluator. The lifted objective is a final row
+# of its own block, with derivative -1 in the epigraph variable.
+struct NLPBlock
+    evaluator::MOI.AbstractNLPEvaluator
+    bounds::Vector{MOI.NLPBoundsPair}
+    objective::Bool
 end
 
-EpigraphNLPEvaluator(d, num_var, num_constr) = EpigraphNLPEvaluator(d,num_var,num_constr,zeros(num_var))
+mutable struct CuttingPlaneEvaluator <: MOI.AbstractNLPEvaluator
+    blocks::Vector{NLPBlock}
+    n::Int
+    sparsity::Vector{Tuple{Int,Int}}
+end
 
-# pass-through
-MathProgBase.isobjlinear(d::EpigraphNLPEvaluator) = MathProgBase.isobjlinear(d.nlpeval)
-MathProgBase.isobjquadratic(d::EpigraphNLPEvaluator) = MathProgBase.isobjquadratic(d.nlpeval)
-MathProgBase.isconstrlinear(d::EpigraphNLPEvaluator) = MathProgBase.isconstrlinear(d.nlpeval)
-MathProgBase.obj_expr(d::EpigraphNLPEvaluator) = MathProgBase.obj_expr(d.nlpeval) # TODO technically objective is f(x) = x_n
+MOI.features_available(::CuttingPlaneEvaluator) = [:Jac]
 
-# TODO implement any feature requested in order to be a true pass-through to the underlying NLP evaluator
-MathProgBase.features_available(d::EpigraphNLPEvaluator) = [:Grad, :Jac]
-
-function MathProgBase.initialize(d::EpigraphNLPEvaluator, requested_features)
-    for feat in requested_features
-        if !(feat in MathProgBase.features_available(d))
-            error("Unsupported feature $feat")
+function MOI.initialize(d::CuttingPlaneEvaluator, features)
+    all(==(:Jac), features) || throw(ArgumentError("Only :Jac is supported"))
+    empty!(d.sparsity)
+    offset = 0
+    for block in d.blocks
+        m = length(block.bounds)
+        required = vcat(m > 0 ? [:Jac] : Symbol[], block.objective ? [:Grad] : Symbol[])
+        MOI.initialize(block.evaluator, required)
+        if m > 0
+            append!(d.sparsity, ((offset + i, j) for (i, j) in MOI.jacobian_structure(block.evaluator)))
+        end
+        offset += m
+        if block.objective
+            offset += 1
+            append!(d.sparsity, ((offset, j) for j in 1:(d.n + 1)))
         end
     end
-    MathProgBase.initialize(d.nlpeval, requested_features)
+    return
 end
 
-# TODO for these, technically f is just the auxiliary variable
-MathProgBase.eval_f(d::EpigraphNLPEvaluator, x) = MathProgBase.eval_f(d.nlpeval, x[1:end-1]) - x[end]
-function MathProgBase.eval_grad_f(d::EpigraphNLPEvaluator, g, x)
-    MathProgBase.eval_grad_f(d.nlpeval, g, x[1:end-1])
-    g[end] = -1 # df/dt = -1 since we've constraint is f(x) - t
+MOI.jacobian_structure(d::CuttingPlaneEvaluator) = d.sparsity
+
+function MOI.eval_constraint(d::CuttingPlaneEvaluator, g, x)
+    point = view(x, 1:d.n)
+    offset = 0
+    for block in d.blocks
+        m = length(block.bounds)
+        if m > 0
+            MOI.eval_constraint(block.evaluator, view(g, offset .+ (1:m)), point)
+        end
+        offset += m
+        if block.objective
+            offset += 1
+            g[offset] = MOI.eval_objective(block.evaluator, point) - x[end]
+        end
+    end
+    return
 end
 
-# g should have num_constr elements, x should have num_var elements
-function MathProgBase.eval_g(d::EpigraphNLPEvaluator, g, x)
-    MathProgBase.eval_g(d.nlpeval, g, x[1:end-1])
-    g[end] = MathProgBase.eval_f(d,x)
+function MOI.eval_constraint_jacobian(d::CuttingPlaneEvaluator, jac, x)
+    point = view(x, 1:d.n)
+    offset = 0
+    for block in d.blocks
+        m = isempty(block.bounds) ? 0 : length(MOI.jacobian_structure(block.evaluator))
+        if !isempty(block.bounds)
+            MOI.eval_constraint_jacobian(block.evaluator, view(jac, offset .+ (1:m)), point)
+        end
+        offset += m
+        if block.objective
+            MOI.eval_objective_gradient(block.evaluator, view(jac, offset .+ (1:d.n)), point)
+            offset += d.n + 1
+            jac[offset] = -1.0
+        end
+    end
+    return
 end
-
-# append (non-sparse) row of jacobian for the epigraph constraint
-#  if there is one
-function MathProgBase.jac_structure(d::EpigraphNLPEvaluator)
-    jstruc = MathProgBase.jac_structure(d.nlpeval)
-    append!(jstruc[1], fill(d.num_constr, d.num_var)) # add num_var new elements to end
-    append!(jstruc[2], collect(1:d.num_var))
-    jstruc
-end
-
-# if d.has_epigraph:
-# J should have the size N+num_var where N is the original number of nonzero elements in the jacobian,
-#  before any epigraph constraint was added
-function MathProgBase.eval_jac_g(d::EpigraphNLPEvaluator, J, x)
-    MathProgBase.eval_jac_g(d.nlpeval, J, x[1:end-1])
-    MathProgBase.eval_grad_f(d, d.∇f, x)
-    J[end-d.num_var+1:end] = d.∇f # set last num_var elements to gradient of f
-end
-

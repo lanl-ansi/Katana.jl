@@ -1,18 +1,17 @@
 # Katana.jl Documentation
 
-Katana.jl is a MathProgBase solver for Convex NonLinearPrograms (NLPs).  Katana.jl solves NLPs via the [Extended Cutting-Plane (ECP)](http://epubs.siam.org/doi/10.1137/0108053) method, which combines an Linear Programming solver with a cutting-plane generator to solve Convex NLPs.  Katana.jl is well suited for large-scale Convex NLPs where most of the constraints are linear and the nonlinear constraints are sparse.
+Katana.jl is a JuMP/MathOptInterface solver for continuous convex nonlinear
+programs. The [Extended Cutting-Plane (ECP)](https://doi.org/10.1137/0108053)
+method combines an LP solver with a cutting-plane generator.
 
 #### Example use
 
 Katana can be used as a solver within a JuMP model. Consider the following non-linear program:
 
 ```julia
-using Katana, JuMP, GLPKMathProgInterface
+using Katana, JuMP, HiGHS
 
-# use Katana with default parameters and GLPK as internal LP solver
-katana = KatanaSolver(GLPKSolverLP())
-
-m = Model(solver=katana)
+m = Model(() -> Katana.Optimizer(HiGHS.Optimizer))
 
 # square-root cone constraint, non-linear constraint intersection example:
 @variable(m, x, start=0.1)
@@ -20,20 +19,23 @@ m = Model(solver=katana)
 @variable(m, z)
 
 @objective(m, Min, x+y)
-@NLconstraint(m, sqrt(x^2 + y^2) <= z-0.25)
+@constraint(m, sqrt(x^2 + y^2) <= z-0.25)
 @constraint(m, x^2 + y^2 <= -z + 1)
 
-solve(m)
+optimize!(m)
+termination_status(m)
 ```
 
-For details on solver parameters, see the [Library documentation](library.html#Katana.KatanaSolver-Tuple{MathProgBase.SolverInterface.AbstractMathProgSolver}).
+For details on solver parameters, see [`Katana.Optimizer`](@ref).
 
 ## Customising Katana for your use case
 
-Katana is designed with modularity in mind. To that end, although the [default cutting plane algorithm](https://github.com/lanl-ansi/Katana.jl/blob/master/src/algorithms.jl) creates separating hyperplanes by performing a single iteration of [Newton-Raphson](https://en.wikipedia.org/wiki/Newton%27s_method) around the optimal solution found by the linearised model, other separation oracles can be substituted through Katana's [Separators API](https://github.com/lanl-ansi/Katana.jl/blob/master/src/separators.jl).
+Katana's default separator generates cuts by linearizing violated nonlinear
+constraints at the current LP solution. To use a different separation
+strategy, pass a custom [`AbstractKatanaSeparator`](@ref) to
+[`Katana.Optimizer`](@ref).
 
-In addition, you may see benefits to substituting a proprietary linear solver (e.g. Gurobi) for improved stability and speed.
+`obj_eps` can stop the solve when the LP objective stops changing. If this
+happens before nonlinear feasibility, Katana returns `OTHER_LIMIT`, not `OPTIMAL`.
 
-Katana appears to also be well-suited for computing decently tight lower bounds on non-linear objective functions. By specifying the `obj_eps` parameter to the `KatanaSolver`, you can control the solver's stopping criterion to be a 'good enough' objective value.
-
-Consult the [User Manual](manual.html) for more.
+Consult the [User Manual](manual.md) for more.

@@ -11,33 +11,38 @@ function visualiseKatanaCuts(m :: JuMP.Model;
     rd = 4
 
     katana_model = getKatanaModel(m)
-    sol = MathProgBase.getsolution(katana_model)
+    sol = katana_model.primal
+    sol === nothing && error("Katana did not return a primal solution")
+    length(sol) == 2 || error("Visualization requires exactly two model variables")
     table = getKatanaCuts(katana_model)
     psols = getKatanaSols(katana_model) # get each solve of the LP
 
     xs = sol[1]
     ys = sol[2]
 
-    # TODO allow caller to specify options, for now just plot from -5,5
     x = collect(xlims[1]:stepsz:xlims[2])
 
-    plotlyjs()
     plt = plot(size=(800,600)) # empty plot
 
     M,N = size(table)
-    @assert N == 5 # only concerning ourselves with 2d case rn
     anim = gif ? Animation() : nothing
     for i in 1:M
-        if table[i,3] == 0 # ignore any cuts on the objective for now
+        if N == 4 || table[i,3] == 0 # skip cuts involving the epigraph variable
             # we have a_1*x_1 + a_2*x_2 = c essentially
             # can restate x_2 as affine transform of x_1: x_2 = -(a_1/a_2)x_1 + c/a_2
             a_1 = table[i,1]
             a_2 = table[i,2]
-            c = table[i,4]
-            cmp = table[i,5] > 0 ? "≥" : "≤"
-            yi = -(a_1/a_2)*x + c/a_2
-            constr_lab = "$(round(a_1,rd))x + $(round(a_2,rd))y $cmp $(round(c,rd))"
-            plot!(plt, x, yi, xlims=xlims, ylims=ylims, lab=constr_lab)
+            c = table[i,end-1]
+            direction = table[i,end]
+            cmp = direction == 0 ? "=" : direction > 0 ? "≥" : "≤"
+            constr_lab = "$(round(a_1; digits=rd))x + $(round(a_2; digits=rd))y $cmp $(round(c; digits=rd))"
+            if !iszero(a_2)
+                plot!(plt, x, -(a_1/a_2).*x .+ c/a_2; xlims, ylims, lab=constr_lab)
+            elseif !iszero(a_1)
+                vline!(plt, [c/a_1]; xlims, ylims, lab=constr_lab)
+            else
+                continue
+            end
             gif && frame(anim, plt)
         end
     end

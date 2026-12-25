@@ -1,0 +1,9 @@
+[deps]
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+Katana = "74478e4c-2a08-488d-a090-bc40d5550df2"
+
+[sources]
+Katana = {path = ".."}
+
+[compat]
+Documenter = "1"
